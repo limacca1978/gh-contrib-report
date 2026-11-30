@@ -1,0 +1,92 @@
+name: "GitHub Contribution Report"
+description: "Generate structured Markdown and PDF contribution reports with visual charts for any GitHub repository."
+author: "Charles Lima"
+
+branding:
+  icon: "bar-chart-2"
+  color: "blue"
+
+inputs:
+  repo:
+    description: "Target repository in 'owner/repo' format."
+    required: false
+    default: "${{ github.repository }}"
+  user:
+    description: "GitHub username to filter contributions."
+    required: true
+  author:
+    description: "Display name for the report header."
+    required: false
+    default: ""
+  title:
+    description: "Custom report title."
+    required: false
+    default: ""
+  output:
+    description: "Output Markdown filename."
+    required: false
+    default: ""
+  summary:
+    description: "Optional Markdown file for Executive Summary."
+    required: false
+    default: ""
+  notes:
+    description: "Optional Markdown file for Technical Notes."
+    required: false
+    default: ""
+  ignore:
+    description: "Space-separated Issue/PR numbers to exclude."
+    required: false
+    default: ""
+  pdf:
+    description: "Set to 'true' to also export the report as a PDF."
+    required: false
+    default: "false"
+  no-charts:
+    description: "Set to 'true' to skip generating matplotlib charts."
+    required: false
+    default: "false"
+  token:
+    description: "GitHub token for API authentication."
+    required: false
+    default: "${{ github.token }}"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.11"
+
+    - name: Install gh-contrib-report
+      shell: bash
+      run: pip install --no-cache-dir gh-contrib-report
+
+    - name: Generate Contribution Report
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.token }}
+        INPUT_REPO: ${{ inputs.repo }}
+        INPUT_USER: ${{ inputs.user }}
+        INPUT_AUTHOR: ${{ inputs.author }}
+        INPUT_TITLE: ${{ inputs.title }}
+        INPUT_OUTPUT: ${{ inputs.output }}
+        INPUT_SUMMARY: ${{ inputs.summary }}
+        INPUT_NOTES: ${{ inputs.notes }}
+        INPUT_IGNORE: ${{ inputs.ignore }}
+        INPUT_PDF: ${{ inputs.pdf }}
+        INPUT_NO_CHARTS: ${{ inputs.no-charts }}
+      run: |
+        ARGS=(--repo "$INPUT_REPO" --user "$INPUT_USER")
+        [ -n "$INPUT_AUTHOR" ] && ARGS+=(--author "$INPUT_AUTHOR")
+        [ -n "$INPUT_TITLE" ] && ARGS+=(--title "$INPUT_TITLE")
+        [ -n "$INPUT_OUTPUT" ] && ARGS+=(--output "$INPUT_OUTPUT")
+        [ -n "$INPUT_SUMMARY" ] && ARGS+=(--summary "$INPUT_SUMMARY")
+        [ -n "$INPUT_NOTES" ] && ARGS+=(--notes "$INPUT_NOTES")
+        if [ -n "$INPUT_IGNORE" ]; then
+          ARGS+=(--ignore $INPUT_IGNORE)
+        fi
+        [ "$INPUT_PDF" = "true" ] && ARGS+=(--pdf)
+        [ "$INPUT_NO_CHARTS" = "true" ] && ARGS+=(--no-charts)
+        gh-contrib-report "${ARGS[@]}"
