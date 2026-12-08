@@ -4,6 +4,7 @@ from any GitHub repository using the GitHub REST API.
 """
 
 import argparse
+import getpass
 import json
 import os
 import re
@@ -22,13 +23,14 @@ import matplotlib.pyplot as plt
 from gh_contrib_report import __version__
 
 
-def print_progress(current, total, prefix="", suffix="", bar_len=24):
+def print_progress(current, total, prefix="", suffix="", bar_len=24, done=None):
     """Render a standardized inline progress bar in the terminal."""
     total = max(total, 1)
     ratio = min(current / total, 1.0)
     filled = int(bar_len * ratio)
-    bar = "â–ˆ" * filled + "â–‘" * (bar_len - filled)
-    end_char = "\n" if current >= total else ""
+    bar = "█" * filled + "░" * (bar_len - filled)
+    is_done = (current >= total) if done is None else done
+    end_char = "\n" if is_done else ""
     line = f"\r{prefix:<24} [{bar}] {ratio * 100:5.1f}% | {suffix}"
     print(f"{line:<96}", end=end_char, flush=True)
 
@@ -48,6 +50,28 @@ def load_github_token(cli_token=None, work_dir=None):
                 if val:
                     return val
     return None
+
+
+def prompt_for_token(reason):
+    """Guide the user to create a GitHub token and prompt for it interactively."""
+    print(f"\n[AUTH] {reason}")
+    print(
+        "\nHow to get a GitHub Personal Access Token (takes ~30 seconds):\n"
+        "  1. Open: https://github.com/settings/tokens/new\n"
+        "  2. Give it a name (e.g., 'gh-contrib-report') and set an expiration.\n"
+        "  3. For public repos, no extra scopes are needed (for private repos, check 'repo').\n"
+        "  4. Click 'Generate token' and copy it.\n"
+        "Tip: Next time, pass --token <TOKEN> or add GITHUB_TOKEN=<TOKEN> to a .env file.\n"
+    )
+    if not sys.stdin.isatty():
+        return None
+    try:
+        new_token = getpass.getpass(
+            "Paste your GitHub token here (input hidden, or press Enter to cancel): "
+        ).strip()
+        return new_token or None
+    except (EOFError, KeyboardInterrupt):
+        return None
 
 
 def load_optional_md(path_str):
@@ -107,10 +131,10 @@ def format_math_html(text):
         expr = (
             expr.replace(r"\log", "log")
             .replace(r"\bmod", "mod")
-            .replace(r"\cdot", "Â·")
-            .replace(r"\le", "â‰¤")
-            .replace(r"\ge", "â‰¥")
-            .replace(r"\neq", "â‰ ")
+            .replace(r"\cdot", "·")
+            .replace(r"\le", "≤")
+            .replace(r"\ge", "≥")
+            .replace(r"\neq", "≠")
         )
         expr = re.sub(r"\\([a-zA-Z]+)", r"\1", expr)
         return f"<em>{expr}</em>"
@@ -118,22 +142,25 @@ def format_math_html(text):
     return re.sub(r"(?<!\\)\$([^$\n]+?)\$", _replace, text)
 
 
-def api_get_all(base_url, endpoint, token=None, params=None, progress_prefix=None):
+def api_get_all(
+    base_url, endpoint, token=None, params=None, progress_prefix=None, auth_state=None
+):
     """Fetch all paginated results from a GitHub REST API endpoint."""
     results = []
     page = 1
     total_pages = 1
     params = dict(params or {})
     params["per_page"] = 100
-
-    headers = {
-        "Accept": "application/vnd.github+json",
-        "User-Agent": f"gh-contrib-report/{__version__}",
-    }
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
+    current_token = auth_state["token"] if auth_state is not None else token
 
     while True:
+        headers = {
+            "Accept": "application/vnd.github+json",
+            "User-Agent": f"gh-contrib-report/{__version__}",
+        }
+        if current_token:
+            headers["Authorization"] = f"Bearer {current_token}"
+
         params["page"] = page
         query = urllib.parse.urlencode(params)
         url = f"{base_url}{endpoint}?{query}"
@@ -141,10 +168,11 @@ def api_get_all(base_url, endpoint, token=None, params=None, progress_prefix=Non
         try:
             with urllib.request.urlopen(req) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
-                total_pages = max(total_pages, parse_last_page(resp.headers.get("Link"), page))
+                link_header = resp.headers.get("Link") or ""
+                total_pages = max(total_pages, parse_last_page(link_header, page))
                 if data:
                     results.extend(data)
-                has_more = bool(data) and len(data) == 100 and page < total_pages
+                has_more = 'rel="next"' in link_header
                 if progress_prefix:
                     done_step = page if has_more else total_pages
                     print_progress(
@@ -152,21 +180,38 @@ def api_get_all(base_url, endpoint, token=None, params=None, progress_prefix=Non
                         total_pages,
                         prefix=progress_prefix,
                         suffix=f"{len(results)} items",
+                        done=not has_more,
                     )
                 if not has_more:
                     break
                 page += 1
         except urllib.error.HTTPError as exc:
             body = exc.read().decode("utf-8", errors="ignore")
+            reason = None
             if exc.code == 401:
-                print("\n[ERROR 401] Invalid or expired GITHUB_TOKEN.")
+                reason = "Invalid or expired GitHub token (HTTP 401)."
             elif exc.code == 403 and "rate limit" in body.lower():
-                print(
-                    "\n[ERROR 403] GitHub API rate limit reached (60 req/h unauthenticated).\n"
-                    "Set GITHUB_TOKEN or pass --token to increase the limit to 5,000 req/h."
+                reason = (
+                    "GitHub API rate limit reached (HTTP 403 — 60 req/h unauthenticated). "
+                    "A personal token raises the limit to 5,000 req/h."
                 )
-            else:
-                print(f"\n[ERROR {exc.code}] Request failed for {url}: {body}")
+            elif exc.code == 404 and not current_token:
+                reason = (
+                    "Repository not found or private (HTTP 404). "
+                    "If this is a private repository, provide a GitHub token with 'repo' scope."
+                )
+
+            if reason:
+                new_token = prompt_for_token(reason)
+                if new_token:
+                    current_token = new_token
+                    if auth_state is not None:
+                        auth_state["token"] = new_token
+                    print("Token received! Retrying request...\n")
+                    continue
+                sys.exit(1)
+
+            print(f"\n[ERROR {exc.code}] Request failed for {url}: {body}")
             sys.exit(1)
 
     return results
@@ -226,7 +271,7 @@ def generate_charts(
     if weeks:
         keys = sorted(weeks.keys())
         values = [weeks[k] for k in keys]
-        __fig, ax = plt.subplots(figsize=(8, 4))
+        _fig, ax = plt.subplots(figsize=(8, 4))
         ax.bar(keys, values, color="#2b6cb0")
         ax.set_title("Weekly Contribution Cadence", fontweight="bold")
         ax.set_xlabel("ISO Week (Year-Week)")
@@ -247,7 +292,7 @@ def generate_charts(
     }
     states = Counter(state_labels.get(r["state"], r["state"]) for r in my_reviews)
     if states:
-        __fig, ax = plt.subplots(figsize=(7, 3.5))
+        _fig, ax = plt.subplots(figsize=(7, 3.5))
         labels = list(states.keys())
         vals = list(states.values())
         colors = {
@@ -359,8 +404,16 @@ def build_parser():
         prog="gh-contrib-report",
         description="Generate Markdown and PDF contribution reports from a GitHub repository.",
     )
-    parser.add_argument("--repo", required=True, help="Target repository in 'owner/repo' format.")
-    parser.add_argument("--user", required=True, help="GitHub username to filter contributions.")
+    parser.add_argument(
+        "--repo",
+        default="",
+        help="Target repository in 'owner/repo' format (prompts interactively if omitted).",
+    )
+    parser.add_argument(
+        "--user",
+        default="",
+        help="GitHub username to filter contributions (prompts interactively if omitted).",
+    )
     parser.add_argument("--author", default="", help="Display name for the report header.")
     parser.add_argument("--title", default="", help="Custom report title.")
     parser.add_argument("--output", default="", help="Output Markdown filename.")
@@ -373,22 +426,80 @@ def build_parser():
         default=[],
         help="Issue/PR numbers to exclude from the report.",
     )
-    parser.add_argument("--token", default="", help="GitHub Personal Access Token (or use GITHUB_TOKEN).")
-    parser.add_argument("--pdf", action="store_true", help="Also export the report as a PDF.")
+    parser.add_argument(
+        "--token", default="", help="GitHub Personal Access Token (or use GITHUB_TOKEN)."
+    )
+    parser.add_argument(
+        "--format",
+        choices=("md", "pdf", "both"),
+        default="",
+        help="Output format: 'md', 'pdf', or 'both'. Prompts interactively if omitted.",
+    )
+    parser.add_argument("--pdf", action="store_true", help="Alias for --format both.")
     parser.add_argument("--no-charts", action="store_true", help="Skip generating matplotlib charts.")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     return parser
+
+
+def resolve_output_format(args):
+    """Determine output format from CLI flags or interactive prompt."""
+    if args.format:
+        return args.format
+    if args.pdf:
+        return "both"
+    if sys.stdin.isatty():
+        choice = (
+            input("Output format? [1] Markdown  [2] PDF  [3] Both (default: 3): ")
+            .strip()
+            .lower()
+        )
+        mapping = {
+            "1": "md",
+            "md": "md",
+            "markdown": "md",
+            "2": "pdf",
+            "pdf": "pdf",
+            "3": "both",
+            "both": "both",
+            "": "both",
+        }
+        return mapping.get(choice, "both")
+    return "md"
+
+
+def resolve_required_inputs(args, parser):
+    """Resolve --repo and --user from CLI flags or interactive prompts."""
+    repo = (args.repo or "").strip()
+    user = (args.user or "").strip().lstrip("@")
+
+    if (not repo or not user) and not sys.stdin.isatty():
+        parser.error("--repo and --user are required in non-interactive mode.")
+
+    try:
+        while not user:
+            user = input("GitHub username (e.g., octocat): ").strip().lstrip("@")
+            if not user:
+                print("Username cannot be empty.")
+
+        while not repo or "/" not in repo:
+            if repo and "/" not in repo:
+                print("Please use 'owner/repo' format (e.g., octocat/hello-world).")
+            repo = input("Repository ('owner/repo'): ").strip()
+    except (EOFError, KeyboardInterrupt):
+        print("\nCancelled.")
+        sys.exit(1)
+
+    return repo, user
 
 
 def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    if "/" not in args.repo:
-        parser.error("--repo must be in 'owner/repo' format.")
+    repo_arg, username = resolve_required_inputs(args, parser)
+    output_format = resolve_output_format(args)
 
-    owner, repo = args.repo.split("/", 1)
-    username = args.user
+    owner, repo = repo_arg.split("/", 1)
     user_l = username.lower()
     ignore_numbers = set(args.ignore)
     work_dir = Path.cwd()
@@ -398,14 +509,25 @@ def main(argv=None):
     charts_dir = work_dir / "charts"
     base_url = f"https://api.github.com/repos/{owner}/{repo}"
     token = load_github_token(args.token, work_dir)
+    auth_state = {"token": token}
 
     auth_status = f"Token ({token[:6]}...)" if token else "Unauthenticated (60 req/h)"
-    print(f"gh-contrib-report v{__version__} | {owner}/{repo} | @{username} | {auth_status}\n")
+    print(f"gh-contrib-report v{__version__} | {owner}/{repo} | @{username} | {auth_status}")
+    if not token:
+        print("Trying to reach GitHub server without a personal token...")
+    print()
 
     # [1/8] Issues
-    all_issues = api_get_all(base_url, "/issues", token, {"state": "all"}, "[1/8] Issues")
+    all_issues = api_get_all(
+        base_url,
+        "/issues",
+        params={"state": "all"},
+        progress_prefix="[1/8] Issues",
+        auth_state=auth_state,
+    )
     my_issues = [
-        i for i in all_issues
+        i
+        for i in all_issues
         if "pull_request" not in i
         and i["user"]["login"].lower() == user_l
         and i["number"] not in ignore_numbers
@@ -413,9 +535,16 @@ def main(argv=None):
     ]
 
     # [2/8] Pull Requests
-    all_prs = api_get_all(base_url, "/pulls", token, {"state": "all"}, "[2/8] Pull Requests")
+    all_prs = api_get_all(
+        base_url,
+        "/pulls",
+        params={"state": "all"},
+        progress_prefix="[2/8] Pull Requests",
+        auth_state=auth_state,
+    )
     my_prs = [
-        pr for pr in all_prs
+        pr
+        for pr in all_prs
         if pr["user"]["login"].lower() == user_l
         and pr["number"] not in ignore_numbers
         and (pr["state"] == "open" or pr.get("merged_at"))
@@ -423,39 +552,49 @@ def main(argv=None):
 
     # [3/8] Discussion & Inline Comments
     issue_comments = api_get_all(
-        base_url, "/issues/comments", token, progress_prefix="[3/8] Discussions"
+        base_url, "/issues/comments", progress_prefix="[3/8] Discussions", auth_state=auth_state
     )
     review_comments = api_get_all(
-        base_url, "/pulls/comments", token, progress_prefix="[3/8] Inline Diffs"
+        base_url, "/pulls/comments", progress_prefix="[3/8] Inline Diffs", auth_state=auth_state
     )
     my_issue_comments = [
-        c for c in issue_comments
+        c
+        for c in issue_comments
         if c.get("user")
         and c["user"]["login"].lower() == user_l
         and extract_issue_number(c.get("issue_url")) not in ignore_numbers
     ]
     my_inline_comments = [
-        c for c in review_comments
+        c
+        for c in review_comments
         if c.get("user")
         and c["user"]["login"].lower() == user_l
         and extract_issue_number(c.get("pull_request_url")) not in ignore_numbers
     ]
 
     # [4/8] Commits & Maintenance Classification
-    commits = api_get_all(base_url, "/commits", token, {"author": username}, "[4/8] Commits")
+    commits = api_get_all(
+        base_url,
+        "/commits",
+        params={"author": username},
+        progress_prefix="[4/8] Commits",
+        auth_state=auth_state,
+    )
     maint_keywords = ("fix", "bug", "merge", "conflict", "hotfix", "refactor", "chore")
     maintenance_commits = []
     for c in commits:
         msg = c["commit"]["message"].splitlines()[0]
         is_merge = len(c.get("parents", [])) > 1
         if is_merge or any(k in msg.lower() for k in maint_keywords):
-            maintenance_commits.append({
-                "sha": c["sha"][:7],
-                "msg": msg,
-                "date": c["commit"]["author"]["date"],
-                "url": c["html_url"],
-                "type": "Merge" if is_merge else "Maintenance/Fix",
-            })
+            maintenance_commits.append(
+                {
+                    "sha": c["sha"][:7],
+                    "msg": msg,
+                    "date": c["commit"]["author"]["date"],
+                    "url": c["html_url"],
+                    "type": "Merge" if is_merge else "Maintenance/Fix",
+                }
+            )
 
     # [5/8] Formal PR Reviews
     prs_to_check = [pr for pr in all_prs if pr["number"] not in ignore_numbers]
@@ -465,18 +604,20 @@ def main(argv=None):
         print_progress(
             idx, total_prs, prefix="[5/8] Reviews", suffix=f"PR #{pr['number']} ({idx}/{total_prs})"
         )
-        reviews = api_get_all(base_url, f"/pulls/{pr['number']}/reviews", token)
+        reviews = api_get_all(base_url, f"/pulls/{pr['number']}/reviews", auth_state=auth_state)
         for r in reviews:
             if r.get("user") and r["user"]["login"].lower() == user_l:
-                my_reviews.append({
-                    "pr_number": pr["number"],
-                    "pr_title": pr["title"],
-                    "pr_author": pr["user"]["login"],
-                    "state": r["state"],
-                    "body": clean_inline(r.get("body")),
-                    "date": r.get("submitted_at"),
-                    "url": r.get("html_url") or pr["html_url"],
-                })
+                my_reviews.append(
+                    {
+                        "pr_number": pr["number"],
+                        "pr_title": pr["title"],
+                        "pr_author": pr["user"]["login"],
+                        "state": r["state"],
+                        "body": clean_inline(r.get("body")),
+                        "date": r.get("submitted_at"),
+                        "url": r.get("html_url") or pr["html_url"],
+                    }
+                )
     if total_prs == 0:
         print_progress(1, 1, prefix="[5/8] Reviews", suffix="0 PRs")
 
@@ -533,7 +674,7 @@ def main(argv=None):
 
     # [7/8] Markdown Report Assembly
     print_progress(1, 2, prefix="[7/8] Report", suffix="building sections")
-    report_title = args.title or f"Contribution Report â€” {owner}/{repo}"
+    report_title = args.title or f"Contribution Report — {owner}/{repo}"
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
 
     lines = [
@@ -547,16 +688,18 @@ def main(argv=None):
     if exec_summary:
         lines.extend(["## Executive Summary", exec_summary + "\n"])
 
-    lines.extend([
-        "## Quantitative Summary",
-        f"- **Pull Requests submitted:** {len(my_prs)}",
-        f"- **Formal PR Reviews:** {len(my_reviews)}",
-        f"- **Inline Code Review Comments:** {len(my_inline_comments)}",
-        f"- **Issues opened:** {len(my_issues)}",
-        f"- **Discussion Comments (Issues/PRs):** {len(my_issue_comments)}",
-        f"- **Total Commits:** {len(commits)} ({len(maintenance_commits)} maintenance/merge)",
-        f"- **Active Days:** {len(activity_by_day)}\n",
-    ])
+    lines.extend(
+        [
+            "## Quantitative Summary",
+            f"- **Pull Requests submitted:** {len(my_prs)}",
+            f"- **Formal PR Reviews:** {len(my_reviews)}",
+            f"- **Inline Code Review Comments:** {len(my_inline_comments)}",
+            f"- **Issues opened:** {len(my_issues)}",
+            f"- **Discussion Comments (Issues/PRs):** {len(my_issue_comments)}",
+            f"- **Total Commits:** {len(commits)} ({len(maintenance_commits)} maintenance/merge)",
+            f"- **Active Days:** {len(activity_by_day)}\n",
+        ]
+    )
     lines = [line for line in lines if line != ""]
 
     if charts:
@@ -569,8 +712,8 @@ def main(argv=None):
         for pr in my_prs:
             status = "Merged" if pr.get("merged_at") else pr["state"].capitalize()
             lines.append(
-                f"- [{fmt_date(pr['created_at'])}] **#{pr['number']} â€” {pr['title']}** "
-                f"({status}) â€” [Link]({pr['html_url']})"
+                f"- [{fmt_date(pr['created_at'])}] **#{pr['number']} — {pr['title']}** "
+                f"({status}) — [Link]({pr['html_url']})"
             )
     else:
         lines.append("- *No Pull Requests recorded.*")
@@ -578,10 +721,10 @@ def main(argv=None):
     lines.append("\n## 2. Code Review & Collaboration")
     if my_reviews:
         for r in my_reviews:
-            snippet = f' â€” *"{clean_inline(r["body"], 120)}"*' if r["body"] else ""
+            snippet = f' — *"{clean_inline(r["body"], 120)}"*' if r["body"] else ""
             lines.append(
                 f"- [{fmt_date(r['date'])}] **{r['state']}** on PR #{r['pr_number']} "
-                f"({r['pr_title']}, by @{r['pr_author']}){snippet} â€” [Link]({r['url']})"
+                f"({r['pr_title']}, by @{r['pr_author']}){snippet} — [Link]({r['url']})"
             )
     else:
         lines.append("- *No formal reviews recorded.*")
@@ -592,15 +735,15 @@ def main(argv=None):
             snippet = clean_inline(c["body"], 100)
             lines.append(
                 f'- [{fmt_date(c["created_at"])}] `{c.get("path", "")}`: '
-                f'"{snippet}" â€” [Link]({c["html_url"]})'
+                f'"{snippet}" — [Link]({c["html_url"]})'
             )
 
     lines.append("\n## 3. Issue Tracking & Discussions")
     if my_issues:
         for i in my_issues:
             lines.append(
-                f"- [{fmt_date(i['created_at'])}] **#{i['number']} â€” {i['title']}** "
-                f"({i['state']}) â€” [Link]({i['html_url']})"
+                f"- [{fmt_date(i['created_at'])}] **#{i['number']} — {i['title']}** "
+                f"({i['state']}) — [Link]({i['html_url']})"
             )
     else:
         lines.append("- *No issues opened.*")
@@ -609,14 +752,14 @@ def main(argv=None):
         lines.append(f"\n### Discussion Feedback ({len(my_issue_comments)})")
         for c in my_issue_comments:
             snippet = clean_inline(c["body"], 100)
-            lines.append(f'- [{fmt_date(c["created_at"])}] "{snippet}" â€” [Link]({c["html_url"]})')
+            lines.append(f'- [{fmt_date(c["created_at"])}] "{snippet}" — [Link]({c["html_url"]})')
 
     lines.append("\n## 4. Maintenance, Bug Fixes & Merges")
     if maintenance_commits:
         for c in maintenance_commits:
             lines.append(
                 f"- [{fmt_date(c['date'])}] `{c['sha']}` ({c['type']}): "
-                f"{c['msg']} â€” [Link]({c['url']})"
+                f"{c['msg']} — [Link]({c['url']})"
             )
     else:
         lines.append("- *No maintenance or merge commits detected.*")
@@ -639,22 +782,29 @@ def main(argv=None):
     )
 
     md_content = "\n".join(lines) + "\n"
-    output_path.write_text(md_content, encoding="utf-8")
-    print_progress(2, 2, prefix="[7/8] Report", suffix="done")
+    save_md = output_format in ("md", "both")
+    save_pdf = output_format in ("pdf", "both")
+
+    if save_md:
+        output_path.write_text(md_content, encoding="utf-8")
+        print_progress(2, 2, prefix="[7/8] Report", suffix="Markdown saved")
+    else:
+        print_progress(2, 2, prefix="[7/8] Report", suffix="assembled in memory")
 
     # [8/8] PDF Export
     pdf_ok = False
-    if args.pdf:
+    if save_pdf:
         pdf_ok = generate_pdf(md_content, pdf_path)
     else:
-        print_progress(1, 1, prefix="[8/8] PDF", suffix="skipped (pass --pdf to enable)")
+        print_progress(1, 1, prefix="[8/8] PDF", suffix="skipped")
 
     print(
         f"\nSummary: {len(my_prs)} PR(s) | {len(my_reviews)} Review(s) | "
         f"{len(my_inline_comments)} Inline | {len(my_issues)} Issue(s) | "
         f"{len(my_issue_comments)} Comment(s) | {len(commits)} Commit(s)"
     )
-    print(f"Markdown saved to: {output_path}")
+    if save_md:
+        print(f"Markdown saved to: {output_path}")
     if pdf_ok:
         print(f"PDF saved to:      {pdf_path}")
 
